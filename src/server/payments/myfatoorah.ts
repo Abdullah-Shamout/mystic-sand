@@ -6,6 +6,7 @@ import type {
   PaymentGateway,
   PaymentMethod,
   PaymentResult,
+  ReturnDisplayStatus,
   VerifyResult,
   WebhookResult,
 } from "./types";
@@ -27,6 +28,9 @@ import type {
 // verify() null discipline (see types.ts): it returns null ONLY when the provider POSITIVELY confirms no
 // decision yet (an empty invoice, or Status PENDING). Every transport/HTTP/parse/ambiguous error THROWS,
 // because the stale-pending reconciler treats null as "safe to cancel" but SKIPS on a throw.
+//
+// inspectReturnPayment() is the ONE deliberate exception to the throw-on-error rule: it is DISPLAY-ONLY
+// (it never touches money/stock/settlement), so it swallows EVERY error → "unknown" and never throws.
 
 const PROVIDER = "myfatoorah";
 // The shopper's payable window: the created invoice expires after one hour.
@@ -37,6 +41,10 @@ const PAYMENT_EXPIRY_MS = 60 * 60 * 1000;
 const SESSION_LIFETIME_MS = 90 * 60 * 1000;
 // Hard per-request ceiling so an unbounded MyFatoorah latency can never hang the settle/checkout path.
 const REQUEST_TIMEOUT_MS = 15_000;
+// A tighter ceiling for the DISPLAY-ONLY inspectReturnPayment lookup: it runs during the result-page
+// render while the shopper waits for their receipt, so a slow provider must fall back fast (to "unknown"
+// → "confirming") rather than hang the page. Settlement is unaffected — this never moves money.
+const DISPLAY_TIMEOUT_MS = 6_000;
 
 /** Our app's PaymentMethod → MyFatoorah's v3 PaymentMethod enum. */
 function mapMethod(method: PaymentMethod): string {
@@ -360,6 +368,47 @@ export function createMyFatoorahGateway(
           raw: { provider: PROVIDER, orderId, invoiceId },
         },
       };
+    },
+
+    async inspectReturnPayment(paymentId: string): Promise<ReturnDisplayStatus> {
+      // DISPLAY-ONLY (see types.ts): this reads ONE attempt by the id MyFatoorah appends to the return
+      // URL (`?paymentId=`), purely to tell a returning shopper "declined — try again" from "still
+      // confirming". It MUST NOT throw and MUST NOT affect settlement, so EVERYTHING is wrapped and any
+      // error — transport, HTTP, parse, malformed shape — collapses to "unknown" (keep "confirming").
+      try {
+        const res = await fetchImpl(`${baseUrl}/v3/payments/${encodeURIComponent(paymentId)}`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(DISPLAY_TIMEOUT_MS),
+        });
+        if (!res.ok) return "unknown";
+
+        const parsed: unknown = await res.json();
+        if (prop(parsed, "IsSuccess") !== true) return "unknown";
+
+        const data = prop(parsed, "Data");
+        // The single-attempt status may arrive as singular `Data.Transaction` (object) or as the first
+        // element of a `Data.Transactions` array — handle both defensively.
+        const transaction = prop(data, "Transaction");
+        const transactions = prop(data, "Transactions");
+        const tx = isObject(transaction)
+          ? transaction
+          : Array.isArray(transactions)
+            ? transactions[0]
+            : undefined;
+        const txStatus = asString(prop(tx, "Status"));
+        const invoiceStatus = asString(prop(prop(data, "Invoice"), "Status"));
+
+        // Precedence matters (paid → declined → pending): a settled attempt must never read as "declined".
+        if (invoiceStatus === "PAID" || txStatus === "SUCCESS") return "paid";
+        if (txStatus === "FAILED" || txStatus === "CANCELED" || invoiceStatus === "CANCELED") {
+          return "declined";
+        }
+        if (txStatus === "INPROGRESS" || txStatus === "AUTHORIZE") return "pending";
+        return "unknown";
+      } catch {
+        return "unknown";
+      }
     },
   };
 }

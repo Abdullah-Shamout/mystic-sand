@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildWebhookSignedString, createMyFatoorahGateway } from "./myfatoorah";
 import { __resetPaymentRegistryForTest, getGateway } from "./registry";
-import type { InitiateInput, PaymentMethod } from "./types";
+import type { InitiateInput, PaymentMethod, ReturnDisplayStatus } from "./types";
 
 // Unit coverage for the MyFatoorah v3 adapter with a MOCKED fetch (deps.fetchImpl) and real Request /
 // Response fixtures — no network. The webhook tests compute the expected Base64 HMAC INDEPENDENTLY (via
@@ -303,6 +303,125 @@ describe("myfatoorah adapter — verify", () => {
       Object.assign(new Error("The operation timed out."), { name: "TimeoutError" }),
     );
     await expect(gatewayWith(fetchImpl).verify(REF)).rejects.toThrow();
+  });
+});
+
+// ── inspectReturnPayment (DISPLAY-ONLY) ─────────────────────────────────────────────────────────────
+
+describe("myfatoorah adapter — inspectReturnPayment", () => {
+  const PAYMENT_ID = "100200";
+
+  /** Calls inspectReturnPayment, failing loudly (not silently passing) if the adapter omits the method. */
+  async function inspect(fetchImpl: FetchMock, paymentId = PAYMENT_ID): Promise<ReturnDisplayStatus> {
+    const gateway = gatewayWith(fetchImpl);
+    if (!gateway.inspectReturnPayment) throw new Error("inspectReturnPayment is not implemented");
+    return gateway.inspectReturnPayment(paymentId);
+  }
+
+  /** A 200 get-payment-details body with a singular Data.Transaction + Data.Invoice (overridable). */
+  function paymentResponse(
+    data: { transaction?: Record<string, unknown>; invoice?: Record<string, unknown> } = {},
+  ) {
+    return jsonResponse({
+      IsSuccess: true,
+      Data: {
+        Invoice: { Status: "PENDING", ...data.invoice },
+        Transaction: { Status: "INPROGRESS", ...data.transaction },
+      },
+    });
+  }
+
+  it("maps a FAILED transaction to declined", async () => {
+    expect(await inspect(fetchReturning(paymentResponse({ transaction: { Status: "FAILED" } })))).toBe(
+      "declined",
+    );
+  });
+
+  it("maps a CANCELED transaction to declined", async () => {
+    expect(await inspect(fetchReturning(paymentResponse({ transaction: { Status: "CANCELED" } })))).toBe(
+      "declined",
+    );
+  });
+
+  it("maps a CANCELED invoice to declined", async () => {
+    // A non-mapped tx status isolates the Invoice.Status=CANCELED rule.
+    const r = await inspect(
+      fetchReturning(paymentResponse({ invoice: { Status: "CANCELED" }, transaction: { Status: "X" } })),
+    );
+    expect(r).toBe("declined");
+  });
+
+  it("maps a SUCCESS transaction to paid", async () => {
+    expect(await inspect(fetchReturning(paymentResponse({ transaction: { Status: "SUCCESS" } })))).toBe(
+      "paid",
+    );
+  });
+
+  it("maps a PAID invoice to paid", async () => {
+    expect(await inspect(fetchReturning(paymentResponse({ invoice: { Status: "PAID" } })))).toBe("paid");
+  });
+
+  it("prefers paid over declined when a PAID invoice carries a FAILED tx (retry-after-failure)", async () => {
+    const r = await inspect(
+      fetchReturning(paymentResponse({ invoice: { Status: "PAID" }, transaction: { Status: "FAILED" } })),
+    );
+    expect(r).toBe("paid");
+  });
+
+  it("maps an INPROGRESS transaction to pending", async () => {
+    expect(await inspect(fetchReturning(paymentResponse({ transaction: { Status: "INPROGRESS" } })))).toBe(
+      "pending",
+    );
+  });
+
+  it("maps an AUTHORIZE transaction to pending", async () => {
+    expect(await inspect(fetchReturning(paymentResponse({ transaction: { Status: "AUTHORIZE" } })))).toBe(
+      "pending",
+    );
+  });
+
+  it("reads a Data.Transactions ARRAY (first element) when there is no singular Transaction", async () => {
+    const fetchImpl = fetchReturning(
+      jsonResponse({
+        IsSuccess: true,
+        Data: {
+          Invoice: { Status: "PENDING" },
+          Transactions: [{ Status: "FAILED" }],
+        },
+      }),
+    );
+    expect(await inspect(fetchImpl)).toBe("declined");
+  });
+
+  it("GETs /v3/payments/<encoded id> with the Bearer header", async () => {
+    const fetchImpl = fetchReturning(paymentResponse({ transaction: { Status: "SUCCESS" } }));
+    await inspect(fetchImpl, "pay 1/2");
+    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("https://apitest.myfatoorah.com/v3/payments/pay%201%2F2");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer SK_TEST_KEY");
+  });
+
+  it("returns unknown (never throws) on a non-2xx response", async () => {
+    expect(await inspect(fetchReturning(jsonResponse({}, 500)))).toBe("unknown");
+  });
+
+  it("returns unknown when IsSuccess is false", async () => {
+    expect(
+      await inspect(fetchReturning(jsonResponse({ IsSuccess: false, Message: "Invalid id", Data: null }))),
+    ).toBe("unknown");
+  });
+
+  it("returns unknown (NOT a throw) when fetch rejects", async () => {
+    const fetchImpl = fetchReturning(
+      Object.assign(new Error("The operation timed out."), { name: "TimeoutError" }),
+    );
+    expect(await inspect(fetchImpl)).toBe("unknown");
+  });
+
+  it("returns unknown for an unrecognized transaction status", async () => {
+    expect(await inspect(fetchReturning(paymentResponse({ transaction: { Status: "WEIRD" } })))).toBe(
+      "unknown",
+    );
   });
 });
 

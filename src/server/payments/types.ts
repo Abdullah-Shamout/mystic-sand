@@ -56,6 +56,9 @@ export type WebhookResult =
   | { ok: true; verify: VerifyResult }
   | { ok: false; reason: string };
 
+/** Display-only status of a single payment ATTEMPT, for the result page. Never drives settlement. */
+export type ReturnDisplayStatus = "paid" | "declined" | "pending" | "unknown";
+
 /**
  * The SERVER seam between the storefront and a payment provider. One implementation per provider
  * (sandbox today; a real KWD gateway later). Unlike the client `lib/payments` seam, this never runs
@@ -83,4 +86,12 @@ export interface PaymentGateway {
   verify(ref: { providerPaymentId: string }): Promise<VerifyResult | null>;
   /** Authenticate + parse a provider webhook. Treat the request as untrusted. */
   parseWebhook(request: Request): Promise<WebhookResult>;
+  /**
+   * Best-effort, DISPLAY-ONLY lookup of ONE payment ATTEMPT by the id the provider appends to the
+   * return URL (MyFatoorah's `?paymentId=`). Used ONLY to tell a returning shopper whether their last
+   * attempt was DECLINED (show "try again") vs still in progress (show "confirming"), when the
+   * authoritative invoice-level verify() is still PENDING. It MUST NOT throw (swallow every error →
+   * "unknown") and MUST NOT affect money/stock/settlement — settleOrder stays the single source of truth.
+   */
+  inspectReturnPayment?(paymentId: string): Promise<ReturnDisplayStatus>;
 }

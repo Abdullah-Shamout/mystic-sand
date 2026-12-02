@@ -27,21 +27,23 @@ export function ResultFailed({
 }: {
   order: Order;
   attempt?: PaymentRecord;
-  reason: "timeout" | null;
+  reason: "timeout" | "declined" | null;
 }) {
   const t = useTranslations("payment");
   const router = useRouter();
   const settings = useLiveSettings();
   const [busy, setBusy] = useState(false);
   const heading = useFocusOnMount<HTMLHeadingElement>();
-  const declined = attempt?.result === "NOT CAPTURED";
+  // `reason === "declined"` is the DB-pending-but-last-attempt-declined case (no attempt row to read).
+  const declined = attempt?.result === "NOT CAPTURED" || reason === "declined";
   const timedOut = !declined && reason === "timeout";
   const retryMethod = order.method === "card" ? "card" : "knet";
 
-  const message = !attempt
-    ? t("failed.awaiting")
-    : declined
-      ? t("failed.declined")
+  // declined wins first, so a decline shows "declined" even with no attempt row (reason-driven case).
+  const message = declined
+    ? t("failed.declined")
+    : !attempt
+      ? t("failed.awaiting")
       : timedOut
         ? t("failed.timeout")
         : t("failed.canceled");
@@ -59,7 +61,7 @@ export function ResultFailed({
     <div
       className="mx-auto max-w-[640px] px-4 py-12 md:py-20"
       data-testid="result-failed"
-      data-result={attempt?.result ?? "NONE"}
+      data-result={attempt?.result ?? (reason === "declined" ? "DECLINED" : "NONE")}
     >
       <div className="text-center">
         {declined ? (
