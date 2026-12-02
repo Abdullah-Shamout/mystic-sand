@@ -1,0 +1,46 @@
+# Mystic Sand — Caddy edge (Phase 9). Terminates TLS and reverse-proxies to the
+# Next app on the internal compose network. The domain is env-driven and not
+# purchased yet; the `:localhost` default lets the stack boot pre-launch. Once a
+# real domain + DNS point at this server, set SITE_DOMAIN in .env and Caddy
+# auto-provisions a Let's Encrypt certificate (persisted in the caddy_data volume).
+
+{$SITE_DOMAIN:localhost} {
+	encode zstd gzip
+
+	# HSTS belongs at the edge, not in-app (see the note in next.config.ts). Added
+	# here, max-age only — no includeSubDomains / preload — so it is safe to turn on
+	# before every subdomain is known or committed to a preload list.
+	header Strict-Transport-Security "max-age=31536000"
+
+	reverse_proxy app:3000 {
+		# Rate-limiter anti-spoofing. The app keys its IP-based rate limiters off
+		# the header named by TRUSTED_IP_HEADER (set to x-real-ip in .env, read by
+		# src/server/net/client-ip.ts). This SET overwrites X-Real-IP with the IP
+		# Caddy itself resolved for the connection ({remote_host}), REPLACING any
+		# client-sent copy — so a client can't forge its own rate-limit bucket.
+		# (NOTE: do not also add `header_up -X-Real-IP`. Caddy applies header ops in
+		# a fixed order — Add, Set, then Delete — not file order, so a delete of the
+		# same name would run AFTER this set and wipe it, keying everyone to
+		# "unknown". The set alone already strips the inbound value.) Caddy also
+		# appends the real client IP to X-Forwarded-For automatically.
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+# ── When Cloudflare is placed in front (a later step) ────────────────────────
+# Cloudflare then becomes the client Caddy sees, so {remote_host} is a Cloudflare
+# edge IP, not the visitor. To key rate limits off the genuine visitor IP:
+#   • configure Caddy to trust ONLY Cloudflare's published IP ranges (so a direct
+#     client can't impersonate Cloudflare), via the `trusted_proxies` option, and
+#   • set TRUSTED_IP_HEADER=cf-connecting-ip in .env and forward the genuine
+#     visitor IP from Cloudflare's CF-Connecting-IP header to the app.
+# Verify the exact v2 directive syntax against the Caddy docs for the version
+# pinned in docker-compose.yml before applying.
+
+# ── Per-IP REQUEST rate limiting ─────────────────────────────────────────────
+# Caddy's STOCK build has NO rate_limit directive — do not add one here, it would
+# fail to parse. An edge per-IP request cap needs a custom Caddy build with the
+# caddy-ratelimit plugin:
+#     xcaddy build --with github.com/mholt/caddy-ratelimit
+# That is a later infra step. (The app already has in-process limiters keyed off
+# the X-Real-IP set above, for login/checkout/contact.)

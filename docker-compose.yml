@@ -1,0 +1,125 @@
+# Mystic Sand — PRODUCTION stack (Phase 9, self-hosting). SEPARATE from
+# docker-compose.dev.yml (which is a dev-only Postgres on host port 5433; this
+# file does not touch it). Nothing binds to the host EXCEPT Caddy's 80/443 —
+# published Docker ports bypass ufw, so only those two may be exposed. Postgres
+# and the app are reachable ONLY on the internal compose network.
+#
+# One env file drives everything: copy .env.production.example to .env (next to
+# this file). Compose reads .env for BOTH compose-file interpolation (${…}) and
+# `env_file:` container injection.
+#
+# First deploy — seed BEFORE the app starts, so it never caches an empty catalog:
+#   cp .env.production.example .env                    # fill in real secrets
+#   docker compose build                               # build app + migrate images
+#   docker compose run --rm migrate                    # apply migrations (brings up postgres)
+#   docker compose run --rm migrate npm run db:seed    # ONE TIME: load the catalog + first admin
+#   docker compose up -d                               # start app + caddy (migrate re-runs, no-op)
+#
+# Redeploy (code change):
+#   docker compose up -d --build
+#   — the `migrate` service re-applies migrations (idempotent/additive) but does
+#     NOT seed, so sold-down stock and admin edits survive. Seed only on the first
+#     deploy (or an intentional, explicit reset).
+#
+# restart policy: long-running services use `unless-stopped` (a user-approved
+# production exception to the no-autostart rule); the one-shot `migrate` uses "no".
+
+name: mystic-sand
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      TZ: Asia/Kuwait
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
+    # No `ports:` — only app + migrate reach it over the internal network.
+    healthcheck:
+      # $$ escapes Compose interpolation so the container shell expands its own env.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrate
+    image: mystic-sand-migrate:latest
+    # One-shot: apply migrations, then exit. Never auto-restarts.
+    restart: "no"
+    env_file: .env
+    environment:
+      TZ: Asia/Kuwait
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    # Dockerfile CMD runs `npm run db:migrate` only. Seed is the explicit
+    # `docker compose run --rm migrate npm run db:seed` step (see header).
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+      args:
+        # Build-time only — INLINED into the client bundle by `next build`. Fill
+        # at go-live once the domain exists; empty is fine pre-domain.
+        NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-}
+        NEXT_PUBLIC_BASE_PATH: ${NEXT_PUBLIC_BASE_PATH:-}
+    image: mystic-sand-app:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: Asia/Kuwait
+    volumes:
+      # Admin-uploaded images persist here (UPLOADS_DIR=/app/uploads in .env).
+      - uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+    # No `ports:` — only Caddy reaches it at app:3000 on the internal network.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    # The ONLY host-published ports in the stack. Caddy terminates TLS here.
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # Caddy reads {$SITE_DOMAIN} from its own env (see Caddyfile).
+      SITE_DOMAIN: ${SITE_DOMAIN:-localhost}
+      TZ: Asia/Kuwait
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data      # ACME certs/keys — persist across restarts.
+      - caddy_config:/config
+    depends_on:
+      - app
+    networks:
+      - internal
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  pgdata:
+  uploads:
+  caddy_data:
+  caddy_config:

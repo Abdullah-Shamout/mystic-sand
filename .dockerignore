@@ -1,0 +1,50 @@
+# Keep the build context small and keep secrets OUT of the image. `npm ci` and
+# `next build` run INSIDE the image, so dev artefacts and host-native binaries
+# never ship. NOTE: drizzle/, messages/, src/, scripts/, public/, next.config.ts,
+# tsconfig.json, drizzle.config.ts, next-env.d.ts and package*.json are NOT listed
+# here — the build and the migrate stage need them.
+
+# Secrets — NEVER bake env into the image (provided at runtime via env_file).
+.env
+.env.*
+
+# Dependencies + build output (rebuilt inside the image — never copy the Windows
+# node_modules in; the native modules must be linux-x64).
+node_modules
+.next
+out
+build
+
+# Local object-storage volume (dev uploads; prod uses a named volume).
+uploads
+
+# VCS + CI metadata.
+.git
+.github
+.gitignore
+.gitattributes
+
+# Tests + their artefacts (not needed to build or run the app).
+tests
+playwright.config.ts
+playwright-report
+test-results
+blob-report
+coverage
+
+# Infra tooling itself (not needed inside the image).
+Dockerfile
+.dockerignore
+docker-compose*.yml
+Caddyfile
+
+# Editor / OS / logs / scratch.
+.vscode
+.idea
+.DS_Store
+*.log
+*.tsbuildinfo
+*.pem
+screenshots
+scratch
+README.md

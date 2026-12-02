@@ -70,6 +70,21 @@ const securityHeaders = [
 // dev server.
 
 const nextConfig: NextConfig = {
+  // PHASE 9 (self-hosting): emit a minimal, self-contained server at `.next/standalone` for the
+  // production Docker image. See node_modules/next/dist/docs/01-app/03-api-reference/05-config/
+  // 01-next-config-js/output.md — `next build` traces the files each route needs (incl. select
+  // node_modules) and writes `.next/standalone/server.js`, so the runtime image needs no `npm install`.
+  // Additive, and compatible with every option below (trailingSlash, headers(), the Turbopack Tailwind
+  // rule, serverExternalPackages, images.unoptimized, next-intl). The standalone server does NOT copy
+  // `public/` or `.next/static` — the Dockerfile copies those in (per the doc's "copy manually" note).
+  //
+  // `next start` (the Playwright webServer + CI e2e) still FULLY serves the `.next` build with this set:
+  // Next 16.4.6 only prints a cosmetic `_log.warn` ("next start does not work with output: standalone …
+  // use node .next/standalone/server.js") and falls through to the identical createServer path (verified
+  // in node_modules/next/dist/server/next.js; `output:"export"` by contrast throws). Confirmed locally:
+  // next start served /icon.png, a /_next/static chunk, /robots.txt and a DB-backed /en/ all 200. The
+  // production image runs `node server.js`, so it never relies on `next start`.
+  output: "standalone",
   // Keep trailing slashes on every URL: the e2e suite and the locale redirect assume them.
   trailingSlash: true,
   // sharp is a native module (used by the image-upload route to re-encode); keep it external so it
