@@ -8,6 +8,12 @@ import { ARGON2_OPTIONS } from "@/server/auth/argon2-params";
 import { getDb, getPool } from "@/server/db";
 import * as t from "@/server/db/schema";
 
+// This script shares src/server/db's (lazy) pool. Disable its per-statement and lock timeouts here
+// (0 = no limit in Postgres) so the reset is never aborted mid-flight. Set BEFORE the first getDb()
+// below, which is where the pool reads these; an explicit env value still wins (`??=`).
+process.env.DB_STATEMENT_TIMEOUT_MS ??= "0";
+process.env.DB_LOCK_TIMEOUT_MS ??= "0";
+
 // Explicit admin credential RESET / RECOVERY — the only recovery path now that seeding is create-only
 // (a re-seed never overwrites an existing admin's hash). Unlike the seed, this FAILS LOUDLY on a
 // missing or weak credential (an explicit reset with no usable password is an error, not a silent

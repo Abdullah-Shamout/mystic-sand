@@ -1,5 +1,7 @@
 import { SignJWT, jwtVerify, type JWTPayload } from "jose";
 
+import { sessionSecretError } from "./session-secret";
+
 // Edge-safe JWT sign/verify for the session cookie. jose is isomorphic (works in the Node runtime
 // AND the Edge runtime the Proxy runs on), so this module has NO "server-only" and NO DB import:
 // session.ts (Node) uses it to mint tokens, and proxy.ts (Edge) uses it for the optimistic check.
@@ -13,13 +15,13 @@ export type SessionTokenPayload = JWTPayload & { sid: string; role: string };
 
 let cachedKey: Uint8Array | undefined;
 
-/** The HMAC key from SESSION_SECRET. Throws (fail closed) if it is missing or too short. */
+/** The HMAC key from SESSION_SECRET. Throws (fail closed) if it is missing, too short, or a known
+ * placeholder — the same rule the instrumentation boot guard checks loudly at startup (sessionSecretError). */
 function getKey(): Uint8Array {
   if (cachedKey) return cachedKey;
-  const secret = process.env.SESSION_SECRET;
-  if (!secret || secret.length < 32) {
-    throw new Error("SESSION_SECRET is missing or too short (need at least 32 characters).");
-  }
+  const secret = process.env.SESSION_SECRET ?? "";
+  const error = sessionSecretError(secret);
+  if (error) throw new Error(error);
   cachedKey = new TextEncoder().encode(secret);
   return cachedKey;
 }

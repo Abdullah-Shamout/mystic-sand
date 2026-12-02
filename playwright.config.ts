@@ -54,6 +54,11 @@ export default defineConfig({
       SANDBOX_WEBHOOK_SECRET: "test-sandbox-webhook-secret",
       // Lets reconcile.spec POST the /api/orders/reconcile route (it 404s without a configured secret).
       RECONCILE_SECRET: "test-reconcile-secret",
+      // The whole serial suite drives many checkouts through ONE `next start` from a single localhost IP
+      // (no XFF), so they all share one bucket in the process-global checkout limiter. Raise its cap far
+      // above the suite's total so purchase specs never trip it; the prod default (15/IP/15min) is proven
+      // by the unit test (src/server/orders/checkout-rate-limit.test.ts), not the e2e.
+      CHECKOUT_RATE_LIMIT_MAX: "100000",
       UPLOADS_DIR: "test-results/uploads",
     },
   },

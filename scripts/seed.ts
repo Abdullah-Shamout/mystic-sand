@@ -12,6 +12,12 @@ import { ARGON2_OPTIONS } from "@/server/auth/argon2-params";
 import { getDb, getPool } from "@/server/db";
 import * as t from "@/server/db/schema";
 
+// This script shares src/server/db's (lazy) pool. Disable its per-statement and lock timeouts here
+// (0 = no limit in Postgres) so a large bulk seed is never aborted mid-flight. Set BEFORE the first
+// getDb() below, which is where the pool reads these; an explicit env value still wins (`??=`).
+process.env.DB_STATEMENT_TIMEOUT_MS ??= "0";
+process.env.DB_LOCK_TIMEOUT_MS ??= "0";
+
 // Idempotent seed: upserts today's canonical catalog from src/data into the DB. Re-running
 // converges to the same state (so it also RESETS stock/prices/copy to the src/data values —
 // safe now because there is no admin yet; the lead should note this before it runs against a

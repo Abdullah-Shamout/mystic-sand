@@ -11,6 +11,8 @@ import { bagKey, computeTotals, priceLines, type Promo } from "@/lib/pricing";
 import { checkoutSchema, type CheckoutForm } from "@/lib/validation";
 import { getDb, schema } from "@/server/db";
 import { logger, redactError } from "@/server/log";
+import { clientIp, ipRateLimitKey } from "@/server/net/client-ip";
+import { recordAndCheckCheckout } from "@/server/orders/checkout-rate-limit";
 import { checkoutCookieName } from "@/server/orders/cookie";
 import { getGateway } from "@/server/payments/registry";
 import { getCatalogData } from "@/server/read/catalog";
@@ -68,6 +70,13 @@ function fail(error: InitiateCheckoutError): InitiateCheckoutResult {
 
 export async function initiateCheckout(input: InitiateCheckoutInput): Promise<InitiateCheckoutResult> {
   try {
+    // Per-IP throttle FIRST — before any validation, DB work or provider initiate() — so every attempt
+    // (even a malformed one) counts and an abuser can't spam pending-order creation + provider calls.
+    // Bucket on the NORMALIZED IP key (IPv6 rotation inside a /64 can't dodge it). On trip, return the
+    // action's existing generic failure (no new error variant, no i18n change): the client surfaces it as
+    // the generic error toast (checkout.errors.generic), never a crash. Fail-closed on limiter error.
+    if (recordAndCheckCheckout(ipRateLimitKey(await clientIp()))) return fail("generic");
+
     const parsed = inputSchema.safeParse(input);
     if (!parsed.success) return fail("invalid");
     const { lines, locale } = parsed.data;

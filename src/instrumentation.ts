@@ -1,5 +1,6 @@
 import { PHASE_PRODUCTION_BUILD } from "next/constants";
 
+import { sessionSecretError } from "@/server/auth/session-secret";
 import { resolveProviderName } from "@/server/payments/registry";
 
 // Next 16 instrumentation (node_modules/next/dist/docs/01-app/03-api-reference/03-file-conventions/
@@ -107,6 +108,51 @@ export function assertPaymentConfig(env: PaymentConfigEnv): void {
   return;
 }
 
+/**
+ * Fail-closed boot guard (1a): in a PRODUCTION deployment the session + checkout cookie writers MUST
+ * force the Secure flag. Pure, env-injected, throws only.
+ *
+ * Both writers — src/server/auth/session.ts `isSecureRequest` (login + password-change cookies) and
+ * src/server/actions/checkout.ts (the per-order checkout-token cookie) — set `secure: true` whenever
+ * `process.env.APP_ENV === "production"`, a RAW (untrimmed, case-sensitive) comparison. The payment
+ * guard above, by contrast, keys on `APP_ENV.trim()`. That divergence is the gap: a value like
+ * "production " (a stray trailing space or CR copied into a .env) boots AS production for payments while
+ * the cookie writers see `"production " !== "production"` and fall back to proto-only — serving
+ * non-Secure auth/checkout cookies in production. This refuses that near-miss: if APP_ENV MEANS
+ * production (trimmed + case-folded) but is not EXACTLY "production", throw.
+ *
+ * It deliberately adds NO NODE_ENV rule: session.ts keys on APP_ENV, not NODE_ENV, on purpose (`next
+ * start` sets NODE_ENV=production even on the local http test server, where a Secure cookie would never
+ * be stored and every login would silently fail), so a NODE_ENV assertion would be wrong here. Given the
+ * current cookie code the ONLY env-detectable way to serve non-Secure cookies in production is this
+ * trim/case near-miss; a literal "APP_ENV=production ⇒ secure" check would be a tautology.
+ */
+export function assertSecureCookies(env: { APP_ENV?: string }): void {
+  const raw = env.APP_ENV ?? "";
+  if (raw.trim().toLowerCase() !== "production") return; // not a production deployment — nothing to assert
+  if (raw !== "production") {
+    throw new Error(
+      `Refusing to boot: APP_ENV is meant to be "production" but is not EXACTLY that string ` +
+        `(got ${JSON.stringify(raw)} — note any surrounding whitespace or casing). The session and ` +
+        `checkout cookie writers compare the RAW APP_ENV to "production" to force the Secure cookie flag, ` +
+        `so this near-miss value would serve auth/checkout cookies WITHOUT Secure in production. Set ` +
+        `APP_ENV=production exactly.`,
+    );
+  }
+}
+
+/**
+ * Fail-closed boot guard (1b): refuse to boot with a missing, too-short, or KNOWN-PLACEHOLDER
+ * SESSION_SECRET, so a deployment can never sign real session cookies with a committed example key. Pure,
+ * env-injected, throws only. Shares sessionSecretError with jwt.ts's lazy key loader, so the loud boot
+ * check and the lazy loader enforce one rule. (The existing length floor already rejected short secrets,
+ * but a 40+-char committed placeholder passed it — this closes that.)
+ */
+export function assertSessionSecret(env: { SESSION_SECRET?: string }): void {
+  const error = sessionSecretError(env.SESSION_SECRET);
+  if (error) throw new Error(`Refusing to boot: ${error}`);
+}
+
 export async function register(): Promise<void> {
   // `register` is called in every runtime; the payment config check is a Node-runtime concern.
   // (instrumentation.ts is also compiled for the Edge runtime because proxy.ts runs on Edge.)
@@ -122,4 +168,6 @@ export async function register(): Promise<void> {
     MYFATOORAH_BASE_URL: process.env.MYFATOORAH_BASE_URL,
     MYFATOORAH_WEBHOOK_SECRET: process.env.MYFATOORAH_WEBHOOK_SECRET,
   });
+  assertSecureCookies({ APP_ENV: process.env.APP_ENV });
+  assertSessionSecret({ SESSION_SECRET: process.env.SESSION_SECRET });
 }
