@@ -16,6 +16,9 @@ import { getGateway } from "@/server/payments/registry";
 //     so the provider stops retrying something that can never succeed (and a forged flood can't DoS us).
 //   • A VALID, authenticated webhook whose settle THROWS (a transient DB/lock failure on a real
 //     payment) → 500, so the provider RETRIES rather than us silently dropping the settle (fail-open).
+//   • A "late_capture" outcome (a CAPTURED payment landed on an order already canceled/failed) → 200,
+//     because retrying cannot fix a terminal order — but we log a LOUD operator alert so a human is
+//     paged to reconcile (refund). settleOrder already recorded the attempt + raised the primary alert.
 // Runs only at request time, never at build.
 
 function ack(): Response {
@@ -59,8 +62,22 @@ export async function POST(
   // Authenticated webhook. A throw here is a transient failure on a GENUINE payment, so return 500 and
   // let the provider retry — acking 200 would fail open and silently drop a real settle.
   try {
-    const outcome = await settleOrder(orderId);
+    // verifyTerminal: the signed, authenticated webhook is the ONE legitimate late-capture detector on
+    // an already-terminal order. It is not an amplification vector (an attacker cannot forge the
+    // signature), unlike the unauthenticated, enumerable result-page ?order= path, which uses the default.
+    const outcome = await settleOrder(orderId, { verifyTerminal: true });
     if (settleChangedStock(outcome)) revalidateTag("catalog", { expire: 0 });
+    if (outcome === "late_capture") {
+      // A CAPTURED payment confirmed against an order already in a terminal (canceled/failed) state.
+      // settleOrder recorded the attempt (a reconcilable DB trace) + raised the primary alert, and moved
+      // NO stock. Retrying can't fix a terminal order, so we still ACK 200 — but we log a loud operator
+      // breadcrumb at the webhook boundary so a human is paged to reconcile (refund / contact the
+      // customer).
+      logger.error(
+        { event: "late_capture_on_terminal_order", provider, orderId },
+        "payment webhook: a CAPTURED payment landed on a terminal order — a human must reconcile (refund)",
+      );
+    }
   } catch (error) {
     logger.error({ event: "webhook_settle_error", provider, orderId, err: redactError(error) }, "payment webhook settle failed");
     return new Response(null, { status: 500 });

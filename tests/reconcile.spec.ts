@@ -1,8 +1,13 @@
-import { expect, test, type Page } from "@playwright/test";
+import crypto from "node:crypto";
+
+import { expect, test, type Browser, type Page } from "@playwright/test";
 
 import {
   backdateOrder,
+  beginBlockingOrderLock,
   clearOrders,
+  countCapturedAttempts,
+  countLockWaiters,
   countSaleMoves,
   insertMismatchAttempt,
   readLatestOrder,
@@ -11,6 +16,35 @@ import {
   resetOrderToPendingUnsettled,
   setVariantStock,
 } from "./db";
+
+// Matches SANDBOX_WEBHOOK_SECRET in playwright.config.ts (webServer env).
+const WEBHOOK_SECRET = "test-sandbox-webhook-secret";
+const signWebhook = (body: string) => crypto.createHmac("sha256", WEBHOOK_SECRET).update(body).digest("hex");
+
+/**
+ * Records the CAPTURED outcome on a live sandbox session WITHOUT settling the order: a plain no-JS form
+ * POST whose `decide` action returns a 303 we never follow (maxRedirects:0), so no /checkout/result
+ * render settles it. Mirrors stock.spec's approveWithoutReturnVisit, but takes an EXISTING sandbox URL
+ * (the order may already be terminal here — we only want the session's outcome set).
+ */
+async function approveSessionWithoutSettling(sandboxUrl: string, browser: Browser): Promise<void> {
+  const noJs = await browser.newContext({ javaScriptEnabled: false, baseURL: "http://localhost:4319" });
+  try {
+    const p2 = await noJs.newPage();
+    let approvePosted = false;
+    await p2.route(/\/sandbox\/pay\//, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await route.fetch({ maxRedirects: 0 }); // hits the server: records CAPTURED on the session, returns 303…
+      approvePosted = true;
+      await route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }); // …but we don't follow it
+    });
+    await p2.goto(sandboxUrl);
+    await p2.getByRole("button", { name: "Approve payment" }).click();
+    await expect.poll(() => approvePosted, { timeout: 10_000 }).toBe(true);
+  } finally {
+    await noJs.close();
+  }
+}
 
 // Stale-pending reconcile (src/server/orders/reconcile.ts + /api/orders/reconcile/). The route is
 // secret-gated; playwright.config sets RECONCILE_SECRET on the webServer. Desktop only: the whole
@@ -160,6 +194,120 @@ test.describe("stale-pending reconcile", () => {
     expect((await readOrder(id))?.status).toBe("paid");
     expect(await readVariantStock("MS-I-50")).toBe(before - 1);
     expect(await countSaleMoves(id)).toBe(1);
+  });
+
+  test("a LATE capture on a reconcile-canceled order is flagged (late_capture), never silently swallowed", async ({ page, browser }) => {
+    // H4: reconcile cancels a stale PENDING order (no outcome chosen), then the shopper pays right at the
+    // deadline — a real CAPTURE lands on a now-canceled order. settleOrder must NOT silently ack it: it
+    // records the attempt (a reconcilable DB trace) + alerts, but moves NO stock (the order is terminal).
+    const before = await readVariantStock("MS-I-50");
+    const ref = await reachSandbox(page, "i"); // pending order; session has NO outcome yet
+    const sandboxUrl = page.url(); // the hosted sandbox page for this live session
+    const order = await readLatestOrder();
+    expect(order?.status).toBe("pending");
+    const id = order!.id;
+
+    // Reconcile cancels the stale pending order (attempt-free, no outcome yet).
+    await backdateOrder(id, 120);
+    const rec = await postReconcile(page, 60);
+    expect(await rec.json()).toEqual({ settled: 0, canceled: 1, skipped: 0 });
+    expect((await readOrder(id))?.status).toBe("canceled");
+
+    // The shopper pays LATE: the still-live session records CAPTURED, but nothing settles it (no return
+    // visit), so the only remaining settle path is the provider's server-to-server webhook.
+    await approveSessionWithoutSettling(sandboxUrl, browser);
+    expect((await readOrder(id))?.status).toBe("canceled"); // still canceled — the approve settled nothing
+    expect(await countCapturedAttempts(id)).toBe(0); // nothing has recorded the capture yet
+
+    // The provider's signed webhook for that capture now lands on the CANCELED order.
+    const body = JSON.stringify({ providerPaymentId: ref });
+    const res = await page.request.post("/api/payments/sandbox/webhook/", {
+      headers: { "x-sandbox-signature": signWebhook(body), "content-type": "application/json" },
+      data: body,
+    });
+    // Retrying can't fix a terminal order → 200 ack. But the capture is NOT swallowed: the order stays
+    // canceled, NO stock moved, NO sale move — and exactly ONE CAPTURED attempt row records the charge
+    // so a human can find and refund it. (The loud operator alert is asserted from the server log.)
+    expect(res.status()).toBe(200);
+    expect((await readOrder(id))?.status).toBe("canceled");
+    expect(await readVariantStock("MS-I-50")).toBe(before);
+    expect(await countSaleMoves(id)).toBe(0);
+    expect(await countCapturedAttempts(id)).toBe(1);
+  });
+
+  test("a result-page visit on a canceled order does NOT trigger the terminal verify (no attempt, stays canceled)", async ({ page, browser }) => {
+    // Amplification guard: settleOrder runs on the result page BEFORE the ownership-cookie gate, for any
+    // enumerable ?order= id. The terminal-order late-capture verify is therefore restricted to the
+    // AUTHENTICATED webhook (verifyTerminal). A result-page GET on a canceled order whose session is
+    // CAPTURED must short-circuit to "already" with NO provider round-trip — so no CAPTURED attempt is
+    // recorded (if it DID verify, the live CAPTURED session would record one, exactly as the webhook test
+    // above proves). Detection of this charge stays the signed webhook's job.
+    const before = await readVariantStock("MS-I-50");
+    await reachSandbox(page, "i");
+    const sandboxUrl = page.url();
+    const order = await readLatestOrder();
+    const id = order!.id;
+    expect(order?.status).toBe("pending");
+
+    // Reconcile cancels the stale pending order, then the shopper's capture lands on the live session.
+    await backdateOrder(id, 120);
+    expect(await (await postReconcile(page, 60)).json()).toEqual({ settled: 0, canceled: 1, skipped: 0 });
+    await approveSessionWithoutSettling(sandboxUrl, browser);
+    expect((await readOrder(id))?.status).toBe("canceled");
+
+    // The shopper returns to the result page. settleOrder runs server-side on this GET, but with
+    // verifyTerminal defaulting FALSE it must NOT verify a terminal order.
+    const resp = await page.goto(`/en/checkout/result/?order=${encodeURIComponent(id)}`);
+    expect(resp?.status()).toBe(200);
+
+    // No provider verify → no CAPTURED attempt recorded; the order is untouched (still canceled, stock as before).
+    expect(await countCapturedAttempts(id)).toBe(0);
+    expect((await readOrder(id))?.status).toBe("canceled");
+    expect(await readVariantStock("MS-I-50")).toBe(before);
+  });
+
+  test("the in-TRANSACTION race (order canceled AFTER the lock-free verify) is also flagged late_capture", async ({ page, browser }) => {
+    // H2/H4 race: settleOrder pre-reads PENDING and verifies CAPTURED with NO lock held, then takes
+    // FOR UPDATE. If the order is canceled INSIDE that window, the in-tx re-check must still catch the
+    // capture — not swallow it as "already". We force the exact interleaving: hold the order row locked
+    // so the webhook's settle blocks at its in-tx SELECT ... FOR UPDATE (it has already pre-read pending
+    // + verified CAPTURED), then cancel + commit so settle wakes to a now-CANCELED order.
+    const before = await readVariantStock("MS-I-50");
+    const ref = await reachSandbox(page, "i");
+    const sandboxUrl = page.url();
+    const order = await readLatestOrder();
+    const id = order!.id;
+    expect(order?.status).toBe("pending");
+
+    // Capture recorded on the session; the (still pending) order has settled nothing yet.
+    await approveSessionWithoutSettling(sandboxUrl, browser);
+    expect((await readOrder(id))?.status).toBe("pending");
+    expect(await countCapturedAttempts(id)).toBe(0);
+
+    // Hold the order row FOR UPDATE so the webhook's settle parks at its in-tx lock (after its lock-free
+    // pre-read + verify). A plain SELECT is not blocked, so settle's pre-read still reads "pending".
+    const lock = await beginBlockingOrderLock(id);
+    try {
+      const body = JSON.stringify({ providerPaymentId: ref });
+      const webhook = page.request.post("/api/payments/sandbox/webhook/", {
+        headers: { "x-sandbox-signature": signWebhook(body), "content-type": "application/json" },
+        data: body,
+      });
+      // Wait (deterministically, no sleeps) until settle is parked on our held lock.
+      await expect.poll(() => countLockWaiters(), { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+      // Cancel inside the held tx and commit — settle now wakes to a CANCELED order.
+      await lock.cancelAndCommit();
+
+      const res = await webhook;
+      // In-tx re-check caught the capture on the now-canceled order: 200 ack, flagged + traced, no stock.
+      expect(res.status()).toBe(200);
+      expect((await readOrder(id))?.status).toBe("canceled");
+      expect(await readVariantStock("MS-I-50")).toBe(before);
+      expect(await countSaleMoves(id)).toBe(0);
+      expect(await countCapturedAttempts(id)).toBe(1);
+    } finally {
+      await lock.dispose();
+    }
   });
 
   test("the route fails closed on a missing or wrong secret", async ({ page }) => {

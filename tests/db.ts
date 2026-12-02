@@ -132,6 +132,16 @@ export async function countSaleMoves(orderId: string): Promise<number> {
   return Number(rows[0]?.n ?? "0");
 }
 
+/** How many CAPTURED payment_attempts rows an order has — the reconcilable trace a late capture on a
+ * terminal order must leave (H4), so a human can find the charge to refund. */
+export async function countCapturedAttempts(orderId: string): Promise<number> {
+  const rows = await dbQueryRows<{ n: string }>(
+    "SELECT count(*)::text AS n FROM payment_attempts WHERE order_id = $1 AND result = 'CAPTURED'",
+    [orderId],
+  );
+  return Number(rows[0]?.n ?? "0");
+}
+
 /**
  * Wipes every site order (and its lines / attempts / moves). payment_attempts has no ON DELETE to
  * orders, so it is deleted FIRST; order_lines cascade from orders, inventory_moves are removed
@@ -481,6 +491,60 @@ export async function beginBlockingHashRotation(username: string): Promise<Admin
         if (!open) return;
         open = false;
         try {
+          await client.query("COMMIT");
+        } finally {
+          await end();
+        }
+      },
+      dispose: async () => {
+        if (!open) return;
+        open = false;
+        try {
+          await client.query("ROLLBACK");
+        } finally {
+          await end();
+        }
+      },
+    };
+  } catch (error) {
+    await end();
+    throw error;
+  }
+}
+
+/** A held in-flight order-row lock on a dedicated connection (H4 in-tx race test). */
+export type OrderLockHandle = {
+  /** Cancels the order inside the held tx and commits — releasing the lock onto a now-CANCELED row. */
+  cancelAndCommit: () => Promise<void>;
+  /** Rolls the held tx back if it was never committed; idempotent, safe in a finally. */
+  dispose: () => Promise<void>;
+};
+
+/**
+ * Opens a dedicated connection, BEGINs a transaction, and takes `SELECT ... FOR UPDATE` on the order
+ * WITHOUT committing — holding the row lock. A concurrent settleOrder that has already pre-read the
+ * order as "pending" and verified CAPTURED (both lock-free) will then BLOCK on its own in-tx
+ * `SELECT ... FOR UPDATE`. cancelAndCommit() flips the row to canceled and commits, so that settle
+ * wakes to a CANCELED order — the exact interleaving the H4 in-transaction late-capture branch guards.
+ */
+export async function beginBlockingOrderLock(orderId: string): Promise<OrderLockHandle> {
+  if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL must be set for the DB test helpers.");
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+  const client: PoolClient = await pool.connect();
+  let open = true;
+  const end = async () => {
+    client.release();
+    await pool.end();
+  };
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT id FROM orders WHERE id = $1 FOR UPDATE", [orderId]);
+    return {
+      cancelAndCommit: async () => {
+        if (!open) return;
+        open = false;
+        try {
+          await client.query("UPDATE orders SET status = 'canceled', finalized_at = now() WHERE id = $1", [orderId]);
           await client.query("COMMIT");
         } finally {
           await end();
