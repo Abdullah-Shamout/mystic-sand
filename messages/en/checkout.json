@@ -11,6 +11,13 @@
     "or": "or pay with KNET or card",
     "instagramHint": "Apple Pay isn’t available inside Instagram — open this page in Safari to use it."
   },
+  "comingSoon": {
+    "title": "Online ordering is coming soon",
+    "text": "You can browse and build your bag now. We’ll be taking orders shortly — contact us on WhatsApp to order in the meantime.",
+    "whatsapp": "Order on WhatsApp",
+    "whatsappText": "Hello Mystic Sand, I’d like to place an order.",
+    "cta": "Continue browsing"
+  },
   "returning": {
     "title": "Deliver to",
     "change": "Change",

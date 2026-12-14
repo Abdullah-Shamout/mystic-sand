@@ -14,6 +14,7 @@ import { logger, redactError } from "@/server/log";
 import { clientIp, ipRateLimitKey } from "@/server/net/client-ip";
 import { recordAndCheckCheckout } from "@/server/orders/checkout-rate-limit";
 import { checkoutCookieName } from "@/server/orders/cookie";
+import { orderingEnabled } from "@/server/orders/ordering";
 import { getGateway } from "@/server/payments/registry";
 import { getCatalogData } from "@/server/read/catalog";
 import { getSettingsData } from "@/server/read/settings";
@@ -37,7 +38,14 @@ export type InitiateCheckoutInput = {
   locale: "en" | "ar";
 };
 
-export type InitiateCheckoutError = "empty" | "unavailable" | "stock" | "promo" | "invalid" | "generic";
+export type InitiateCheckoutError =
+  | "disabled"
+  | "empty"
+  | "unavailable"
+  | "stock"
+  | "promo"
+  | "invalid"
+  | "generic";
 
 export type InitiateCheckoutResult =
   | { ok: true; redirectUrl: string }
@@ -70,6 +78,13 @@ function fail(error: InitiateCheckoutError): InitiateCheckoutResult {
 
 export async function initiateCheckout(input: InitiateCheckoutInput): Promise<InitiateCheckoutResult> {
   try {
+    // HARD BACKSTOP for the soft-launch ordering gate. Fail-closed and FIRST — before the rate-limit
+    // check, any validation, any DB work and the provider initiate() — so a disabled store creates no
+    // pending order and opens no provider/sandbox session. This is the single money-path entry (KNET,
+    // card and Apple Pay / express all reach here), so this one gate covers every server path. The
+    // client hides the checkout UI too, but the server never trusts that.
+    if (!orderingEnabled()) return fail("disabled");
+
     // Per-IP throttle FIRST — before any validation, DB work or provider initiate() — so every attempt
     // (even a malformed one) counts and an abuser can't spam pending-order creation + provider calls.
     // Bucket on the NORMALIZED IP key (IPv6 rotation inside a /64 can't dodge it). On trip, return the

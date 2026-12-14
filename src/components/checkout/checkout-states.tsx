@@ -1,8 +1,10 @@
 "use client";
 
 import { useTranslations } from "next-intl";
+import { WhatsAppIcon } from "@/components/brand/brand-icons";
 import { Logo } from "@/components/brand/logo";
 import { CatalogGrid } from "@/components/product/catalog-grid";
+import { WhatsAppAnchor } from "@/components/settings/live";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Link } from "@/i18n/navigation";
@@ -36,6 +38,42 @@ export function CheckoutSkeleton() {
         </div>
         <Skeleton className="hidden h-[460px] w-full lg:block" />
       </div>
+    </div>
+  );
+}
+
+/**
+ * Soft-launch gate: online ordering is disabled (orderingEnabled() is false on the server), so the
+ * checkout/payment UI is replaced by a "coming soon" notice. Shoppers keep their bag and can still
+ * browse; they just can't pay yet. The server action is the authoritative backstop — this is UI only.
+ */
+export function CheckoutComingSoon() {
+  const t = useTranslations("checkout.comingSoon");
+
+  return (
+    <div>
+      <div
+        className="mx-auto flex max-w-xl flex-col items-center px-6 pt-16 pb-14 text-center md:pt-24 md:pb-20"
+        data-testid="checkout-coming-soon"
+      >
+        <div aria-hidden>
+          <Logo variant="mark" className="h-14 w-auto" title="" />
+        </div>
+        <h1 className="caps mt-8 font-serif text-title-sm font-medium md:text-title">{t("title")}</h1>
+        <p className="mt-4 max-w-md text-[16px] text-muted">{t("text")}</p>
+        <div className="mt-8 flex flex-col items-center gap-4">
+          <Button asChild size="lg" variant="secondary">
+            <WhatsAppAnchor text={t("whatsappText")} target="_blank" rel="noopener noreferrer">
+              <WhatsAppIcon className="size-[18px]" />
+              {t("whatsapp")}
+            </WhatsAppAnchor>
+          </Button>
+          <Button asChild variant="link" className="text-[14px]">
+            <Link href="/shop/perfumes">{t("cta")}</Link>
+          </Button>
+        </div>
+      </div>
+      <CatalogGrid slugs={["i", "ii", "iii"]} columns={3} />
     </div>
   );
 }

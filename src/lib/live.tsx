@@ -23,15 +23,31 @@ import { defaultSettings, type StoreSettings } from "@/lib/settings";
 
 /** Plain, serializable catalog data as it crosses the server→client boundary (no Maps). */
 export type LiveCatalogData = { products: Product[]; categories: Category[] };
-export type LiveData = { catalog: LiveCatalogData; settings: StoreSettings; home: HomeOverrides };
+export type LiveData = {
+  catalog: LiveCatalogData;
+  settings: StoreSettings;
+  home: HomeOverrides;
+  /** Whether online ordering is enabled — the server's orderingEnabled() read at request/render time
+   * (runtime, not a build-time constant), so the storefront can hide the checkout/payment UI when the
+   * soft-launch gate is closed. The server action is the authoritative backstop; this is UI only. */
+  orderingEnabled: boolean;
+};
 
-type LiveContextValue = { catalog: Catalog; settings: StoreSettings; home: HomeOverrides };
+type LiveContextValue = {
+  catalog: Catalog;
+  settings: StoreSettings;
+  home: HomeOverrides;
+  orderingEnabled: boolean;
+};
 
 // Default = the seed/defaults, so a hook used (wrongly) outside the provider still renders sanely.
+// orderingEnabled defaults to false (fail-closed): a consumer reached outside the provider shows the
+// "coming soon" notice rather than a payment button.
 const DEFAULT_CONTEXT: LiveContextValue = {
   catalog: baseCatalog,
   settings: defaultSettings,
   home: EMPTY_HOME,
+  orderingEnabled: false,
 };
 
 const LiveContext = createContext<LiveContextValue>(DEFAULT_CONTEXT);
@@ -46,8 +62,8 @@ export function LiveProvider({ value, children }: { value: LiveData; children: R
   );
 
   const ctx = useMemo<LiveContextValue>(
-    () => ({ catalog, settings: value.settings, home: value.home }),
-    [catalog, value.settings, value.home],
+    () => ({ catalog, settings: value.settings, home: value.home, orderingEnabled: value.orderingEnabled }),
+    [catalog, value.settings, value.home, value.orderingEnabled],
   );
 
   // Publish to the non-hook getters. Client-only (the module snapshot must never be shared across
@@ -78,6 +94,11 @@ export function useLiveSettings(): StoreSettings {
 /** Render-safe home-override hook. */
 export function useLiveHome(): HomeOverrides {
   return useContext(LiveContext).home;
+}
+
+/** Render-safe ordering-enabled hook. Runtime flag from the server's orderingEnabled(); UI only. */
+export function useOrderingEnabled(): boolean {
+  return useContext(LiveContext).orderingEnabled;
 }
 
 // --- non-hook getters (event handlers / effects / store actions) ----------------------

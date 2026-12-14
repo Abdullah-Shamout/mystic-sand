@@ -4,6 +4,7 @@ import { AdminIntl } from "@/components/admin/admin-intl";
 import { AdminShell } from "@/components/admin/admin-shell";
 import { LiveProvider } from "@/lib/live";
 import { verifySession } from "@/server/auth/session";
+import { orderingEnabled } from "@/server/orders/ordering";
 import { getAdminCatalogData } from "@/server/read/catalog";
 import { getHomeData } from "@/server/read/home";
 import { getSettingsData } from "@/server/read/settings";
@@ -43,7 +44,7 @@ export default async function AdminLayout({ children, params }: Props) {
 
   return (
     <AdminIntl admin={messages.admin}>
-      <LiveProvider value={{ catalog, settings, home }}>
+      <LiveProvider value={{ catalog, settings, home, orderingEnabled: orderingEnabled() }}>
         <AdminShell>{children}</AdminShell>
       </LiveProvider>
     </AdminIntl>

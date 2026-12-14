@@ -7,6 +7,7 @@ import { Providers } from "@/components/layout/providers";
 import { directionOf, routing } from "@/i18n/routing";
 import { omit } from "@/lib/omit";
 import { verifySession } from "@/server/auth/session";
+import { orderingEnabled } from "@/server/orders/ordering";
 import { getCatalogData } from "@/server/read/catalog";
 import { getHomeData } from "@/server/read/home";
 import { getSettingsData } from "@/server/read/settings";
@@ -87,7 +88,7 @@ export default async function LocaleLayout({ children, params }: LayoutProps<"/[
           {t("skipToContent")}
         </a>
         <NextIntlClientProvider messages={messages}>
-          <Providers dir={dir} live={{ catalog, settings, home }} isAdmin={isAdmin}>
+          <Providers dir={dir} live={{ catalog, settings, home, orderingEnabled: orderingEnabled() }} isAdmin={isAdmin}>
             {children}
           </Providers>
         </NextIntlClientProvider>
